@@ -8,13 +8,30 @@ import '../config/server_config.dart';
 import '../models/photo.dart';
 import '../services/upload_service.dart';
 
-/// A photo the user picked but hasn't uploaded yet.
+/// A photo in a form: either one the user just picked (not uploaded yet), or one the post already
+/// has (edit forms), which is kept as it is.
 class PickedPhoto {
-  final Uint8List bytes;
+  /// The picked file. Null for a photo the post already has.
+  final Uint8List? bytes;
   final String contentType;
   final String name;
 
-  const PickedPhoto({required this.bytes, required this.contentType, required this.name});
+  /// For a photo the post already has: its storage key and a URL to show it.
+  final String? existingKey;
+  final String? existingUrl;
+
+  const PickedPhoto({required Uint8List this.bytes, required this.contentType, required this.name})
+      : existingKey = null,
+        existingUrl = null;
+
+  PickedPhoto.existing(Photo photo)
+      : bytes = null,
+        contentType = '',
+        name = '',
+        existingKey = photo.s3Key,
+        existingUrl = photo.url;
+
+  bool get isExisting => bytes == null;
 }
 
 /// The image types the API accepts for listing and report photos (see backend storage.py).
@@ -31,7 +48,8 @@ String _contentTypeFor(XFile file) {
   return 'image/jpeg';
 }
 
-/// Uploads the picked photos and returns them in order, ready to attach to a new post.
+/// Uploads the picked photos and returns them in order, ready to attach to a post. Photos the post
+/// already has are not uploaded again; they keep their key.
 ///
 /// Live mode: each file goes to storage through a presigned upload (`POST /uploads`), and the
 /// returned key is what the post sends as `photo_keys`. Mock mode: nothing is uploaded; the photo
@@ -41,11 +59,16 @@ Future<List<Photo>> uploadPickedPhotos(WidgetRef ref, List<PickedPhoto> picked, 
   final mock = ref.read(serverConfigProvider).useMockData;
   for (var i = 0; i < picked.length; i++) {
     final p = picked[i];
-    if (mock) {
-      photos.add(Photo(s3Key: '', url: 'data:${p.contentType};base64,${base64Encode(p.bytes)}', sortOrder: i));
+    final bytes = p.bytes;
+    if (bytes == null) {
+      photos.add(Photo(s3Key: p.existingKey ?? '', url: p.existingUrl ?? '', sortOrder: i));
       continue;
     }
-    final key = await ref.read(uploadServiceProvider).uploadPhoto(bytes: p.bytes, kind: kind, contentType: p.contentType);
+    if (mock) {
+      photos.add(Photo(s3Key: '', url: 'data:${p.contentType};base64,${base64Encode(bytes)}', sortOrder: i));
+      continue;
+    }
+    final key = await ref.read(uploadServiceProvider).uploadPhoto(bytes: bytes, kind: kind, contentType: p.contentType);
     photos.add(Photo(s3Key: key, url: '', sortOrder: i));
   }
   return photos;
@@ -104,6 +127,20 @@ class _PhotoPickerFieldState extends State<PhotoPickerField> {
     widget.onChanged(next);
   }
 
+  Widget _thumbnail(PickedPhoto photo, ThemeData theme) {
+    final bytes = photo.bytes;
+    if (bytes != null) return Image.memory(bytes, width: 72, height: 72, fit: BoxFit.cover);
+    final broken = Container(
+      width: 72,
+      height: 72,
+      color: theme.colorScheme.surfaceContainerHighest,
+      child: Icon(Icons.image_outlined, color: theme.hintColor),
+    );
+    final url = photo.existingUrl ?? '';
+    if (url.isEmpty) return broken;
+    return Image.network(url, width: 72, height: 72, fit: BoxFit.cover, errorBuilder: (_, __, ___) => broken);
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -123,7 +160,7 @@ class _PhotoPickerFieldState extends State<PhotoPickerField> {
                 children: [
                   ClipRRect(
                     borderRadius: BorderRadius.circular(8),
-                    child: Image.memory(widget.photos[i].bytes, width: 72, height: 72, fit: BoxFit.cover),
+                    child: _thumbnail(widget.photos[i], theme),
                   ),
                   if (i == 0)
                     Positioned(

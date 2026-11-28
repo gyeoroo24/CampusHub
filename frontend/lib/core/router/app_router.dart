@@ -21,6 +21,7 @@ import '../../features/campus_services/ui/campus_services_dialog.dart';
 import '../../features/events/providers/events_providers.dart';
 import '../../features/events/ui/event_dialogs.dart';
 import '../../features/events/ui/events_screen.dart';
+import '../../features/landing/ui/landing_screen.dart';
 import '../../features/mess/ui/mess_screen.dart';
 import '../../features/placement/ui/company_screen.dart';
 import '../../features/placement/ui/placement_screen.dart';
@@ -45,11 +46,14 @@ final rootNavigatorKey = GlobalKey<NavigatorState>();
 
 final GoRouter appRouter = GoRouter(
   navigatorKey: rootNavigatorKey,
-  initialLocation: '/buy',
+  initialLocation: '/',
   routes: [
+    // Landing page. Cognito's Hosted UI sends the browser back to `/?code=...&state=...`; main()
+    // has already saved that address for the sign-in to finish, so go on into the app.
     GoRoute(
       path: '/',
-      redirect: (_, __) => '/buy',
+      redirect: (_, state) => state.uri.queryParameters.containsKey('code') ? '/buy' : null,
+      builder: (context, state) => const LandingScreen(),
     ),
     GoRoute(
       path: '/buy',

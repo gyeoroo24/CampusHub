@@ -22,10 +22,12 @@ import 'package:campus_hub/features/lost_found/data/mock_lost_found_repository.d
 import 'package:campus_hub/features/lost_found/providers/lost_found_providers.dart';
 import 'package:campus_hub/features/wanted/data/wanted_repository.dart';
 import 'package:campus_hub/features/wanted/domain/wanted_post.dart';
+import 'package:campus_hub/core/router/app_router.dart';
 import 'package:campus_hub/main.dart';
 
 void main() {
   setUp(() {
+    appRouter.go('/buy'); // the app opens on the landing page; these tests start in Buy & Sell
     MockAlertsRepository.resetMockData();
     MockWantedRepository.resetMockData();
     MockCampusServicesRepository.resetMockData();

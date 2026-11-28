@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import '../../../../core/utils/numbers_only_formatter.dart';
 import '../../../../core/widgets/category_picker.dart';
+import '../../../../core/widgets/photo_picker_field.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/models/category_ref.dart';
 import '../../domain/buy_sell_item.dart';
@@ -43,6 +44,13 @@ class _EditListingDialogState extends ConsumerState<EditListingDialog> {
   late ListingItem _original = widget.item;
   bool _isLoading = true;
 
+  /// The photo list being edited, starting from the listing's saved photos.
+  List<PickedPhoto> _photos = [];
+
+  /// True once the full listing (with every photo) has loaded. Until then the photos can't be
+  /// edited: saving a partial list would delete the photos that weren't shown.
+  bool _photosReady = false;
+
   @override
   void initState() {
     super.initState();
@@ -67,12 +75,39 @@ class _EditListingDialogState extends ConsumerState<EditListingDialog> {
   Future<void> _loadFullListing() async {
     try {
       final full = await ref.read(buySellRepositoryProvider).getListingById(widget.item.id);
-      if (full != null && mounted) setState(() => _fill(full));
+      if (full != null && mounted) {
+        setState(() {
+          _fill(full);
+          _photos = _savedPhotos(full);
+          _photosReady = !_hasUnknownPhotos(full);
+        });
+      }
     } catch (_) {
       // Keep what we have: Save only sends the fields the seller changed, so nothing is wiped.
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
+  }
+
+  static List<PickedPhoto> _savedPhotos(ListingItem item) {
+    final sorted = [...item.photos]..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
+    return [for (final p in sorted) PickedPhoto.existing(p)];
+  }
+
+  /// A photo without a storage key can't be kept by key, so editing would drop it.
+  static bool _hasUnknownPhotos(ListingItem item) => item.photos.any((p) => p.s3Key.isEmpty);
+
+  /// Whether the photo list differs from the saved one (added, removed or reordered).
+  bool get _photosChanged {
+    if (!_photosReady) return false;
+    final saved = _savedPhotos(_original).map((p) => p.existingKey).toList();
+    if (_photos.any((p) => !p.isExisting)) return true;
+    final now = _photos.map((p) => p.existingKey).toList();
+    if (now.length != saved.length) return true;
+    for (var i = 0; i < now.length; i++) {
+      if (now[i] != saved[i]) return true;
+    }
+    return false;
   }
 
   @override
@@ -100,22 +135,33 @@ class _EditListingDialogState extends ConsumerState<EditListingDialog> {
         price != _original.price ||
         (categoryId != null && categoryId != _original.category.id) ||
         _negotiable != _original.negotiable;
-    if (!changed) {
+    final photosChanged = _photosChanged;
+    if (!changed && !photosChanged) {
       Navigator.pop(context, false);
       return;
     }
 
     setState(() => _isSaving = true);
+    final repo = ref.read(buySellRepositoryProvider);
+    var textSaved = false;
     try {
-      await ref.read(buySellRepositoryProvider).updateListing(
-            widget.item.id,
-            title: title != _original.title.trim() ? title : null,
-            description: description != _original.description.trim() ? description : null,
-            price: price != _original.price ? price : null,
-            categoryId: categoryId != _original.category.id ? categoryId : null,
-            location: location != _original.location.trim() ? location : null,
-            negotiable: _negotiable != _original.negotiable ? _negotiable : null,
-          );
+      if (changed) {
+        await repo.updateListing(
+          widget.item.id,
+          title: title != _original.title.trim() ? title : null,
+          description: description != _original.description.trim() ? description : null,
+          price: price != _original.price ? price : null,
+          categoryId: categoryId != _original.category.id ? categoryId : null,
+          location: location != _original.location.trim() ? location : null,
+          negotiable: _negotiable != _original.negotiable ? _negotiable : null,
+        );
+        textSaved = true;
+      }
+      if (photosChanged) {
+        // New photos are uploaded first; the listing then gets the whole list in its new order.
+        final uploaded = await uploadPickedPhotos(ref, _photos, kind: 'listing_photo');
+        await repo.replacePhotos(widget.item.id, [for (final p in uploaded) p.s3Key]);
+      }
 
       ref.invalidate(buySellListingsProvider);
       ref.read(buySellPaginationProvider.notifier).loadInitial();
@@ -130,10 +176,26 @@ class _EditListingDialogState extends ConsumerState<EditListingDialog> {
         );
       }
     } catch (e) {
+      if (textSaved) {
+        // The details were saved; only the photos failed. Refresh the feed so it shows the new
+        // details, and keep the form open so the photos can be tried again.
+        ref.invalidate(buySellListingsProvider);
+        ref.read(buySellPaginationProvider.notifier).loadInitial();
+        _original = _original.copyWith(
+          title: title,
+          description: description,
+          location: location,
+          price: price,
+          negotiable: _negotiable,
+          category: _selectedCategory,
+        );
+      }
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Failed to update listing: $e'),
+            content: Text(textSaved
+                ? 'Details saved, but the photos could not be updated: $e'
+                : 'Failed to update listing: $e'),
             backgroundColor: Colors.red,
             behavior: SnackBarBehavior.floating,
           ),
@@ -244,6 +306,15 @@ class _EditListingDialogState extends ConsumerState<EditListingDialog> {
                     labelText: 'Campus Location',
                     hintText: 'e.g. R-Block Hostel / CSA Dept',
                   ),
+                ),
+                const SizedBox(height: 8),
+                PhotoPickerField(
+                  photos: _photos,
+                  enabled: _photosReady && !_isSaving,
+                  label: _photosReady
+                      ? null
+                      : "Photos (couldn't load this listing's photos, so they can't be changed right now)",
+                  onChanged: (p) => setState(() => _photos = p),
                 ),
                 const SizedBox(height: 8),
                 TextFormField(

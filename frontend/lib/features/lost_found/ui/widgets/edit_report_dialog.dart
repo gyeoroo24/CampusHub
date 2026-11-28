@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../../../../core/widgets/category_picker.dart';
+import '../../../../core/widgets/photo_picker_field.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/models/category_ref.dart';
 import '../../domain/lost_found_item.dart';
@@ -22,13 +23,71 @@ class _EditReportDialogState extends ConsumerState<EditReportDialog> {
   CategoryRef? _selectedCategory;
   bool _isSaving = false;
 
+  /// The report as saved, which the form starts from and Save compares against. Lists may not
+  /// carry every photo, so the full report is loaded before the form shows.
+  late LostFoundItem _original = widget.item;
+  bool _isLoading = true;
+
+  /// The photo list being edited, starting from the report's saved photos.
+  List<PickedPhoto> _photos = [];
+
+  /// True once the full report (with every photo) has loaded. Until then the photos can't be
+  /// edited: saving a partial list would delete the photos that weren't shown.
+  bool _photosReady = false;
+
   @override
   void initState() {
     super.initState();
-    _titleController = TextEditingController(text: widget.item.title ?? '');
-    _locationController = TextEditingController(text: widget.item.location);
-    _descController = TextEditingController(text: widget.item.description);
-    _selectedCategory = widget.item.category;
+    _titleController = TextEditingController();
+    _locationController = TextEditingController();
+    _descController = TextEditingController();
+    _fill(widget.item);
+    _loadFullReport();
+  }
+
+  void _fill(LostFoundItem item) {
+    _original = item;
+    _titleController.text = item.title ?? '';
+    _locationController.text = item.location;
+    _descController.text = item.description;
+    _selectedCategory = item.category;
+  }
+
+  Future<void> _loadFullReport() async {
+    try {
+      final full = await ref
+          .read(lostFoundRepositoryProvider)
+          .getReportById(widget.item.id, type: widget.item.kind);
+      if (full != null && mounted) {
+        setState(() {
+          _fill(full);
+          _photos = _savedPhotos(full);
+          _photosReady = !full.photos.any((p) => p.s3Key.isEmpty);
+        });
+      }
+    } catch (_) {
+      // Keep what we have: the text can still be edited; the photos stay locked.
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  static List<PickedPhoto> _savedPhotos(LostFoundItem item) {
+    final sorted = [...item.photos]..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
+    return [for (final p in sorted) PickedPhoto.existing(p)];
+  }
+
+  /// Whether the photo list differs from the saved one (added, removed or reordered).
+  bool get _photosChanged {
+    if (!_photosReady) return false;
+    if (_photos.any((p) => !p.isExisting)) return true;
+    final saved = _savedPhotos(_original).map((p) => p.existingKey).toList();
+    final now = _photos.map((p) => p.existingKey).toList();
+    if (now.length != saved.length) return true;
+    for (var i = 0; i < now.length; i++) {
+      if (now[i] != saved[i]) return true;
+    }
+    return false;
   }
 
   @override
@@ -39,24 +98,56 @@ class _EditReportDialogState extends ConsumerState<EditReportDialog> {
     super.dispose();
   }
 
+  void _refreshFeeds() {
+    ref.invalidate(lostReportsProvider);
+    ref.invalidate(foundReportsProvider);
+    ref.read(lostReportsPaginationProvider.notifier).loadInitial();
+    ref.read(foundReportsPaginationProvider.notifier).loadInitial();
+  }
+
   Future<void> _handleSave() async {
     if (!_formKey.currentState!.validate()) return;
 
-    setState(() => _isSaving = true);
-    try {
-      await ref.read(lostFoundRepositoryProvider).updateReport(
-            widget.item.id,
-            type: widget.item.kind,
-            title: _titleController.text.trim(),
-            description: _descController.text.trim(),
-            categoryId: _selectedCategory?.id,
-            location: _locationController.text.trim(),
-          );
+    final title = _titleController.text.trim();
+    final description = _descController.text.trim();
+    final location = _locationController.text.trim();
+    final categoryId = _selectedCategory?.id;
+    final textChanged = title != (_original.title ?? '').trim() ||
+        description != _original.description.trim() ||
+        location != _original.location.trim() ||
+        (categoryId != null && categoryId != _original.category.id);
+    final photosChanged = _photosChanged;
+    if (!textChanged && !photosChanged) {
+      Navigator.pop(context, false);
+      return;
+    }
 
-      ref.invalidate(lostReportsProvider);
-      ref.invalidate(foundReportsProvider);
-      ref.read(lostReportsPaginationProvider.notifier).loadInitial();
-      ref.read(foundReportsPaginationProvider.notifier).loadInitial();
+    setState(() => _isSaving = true);
+    final repo = ref.read(lostFoundRepositoryProvider);
+    var textSaved = false;
+    try {
+      if (textChanged) {
+        await repo.updateReport(
+          widget.item.id,
+          type: widget.item.kind,
+          title: title,
+          description: description,
+          categoryId: categoryId,
+          location: location,
+        );
+        textSaved = true;
+      }
+      if (photosChanged) {
+        // New photos are uploaded first; the report then gets the whole list in its new order.
+        final uploaded = await uploadPickedPhotos(
+          ref,
+          _photos,
+          kind: widget.item.kind == PostType.lost ? 'lost_report_photo' : 'found_report_photo',
+        );
+        await repo.replacePhotos(widget.item.id, widget.item.kind, [for (final p in uploaded) p.s3Key]);
+      }
+
+      _refreshFeeds();
 
       if (mounted) {
         Navigator.pop(context, true);
@@ -68,10 +159,23 @@ class _EditReportDialogState extends ConsumerState<EditReportDialog> {
         );
       }
     } catch (e) {
+      if (textSaved) {
+        // The details were saved; only the photos failed. Refresh the feeds so they show the new
+        // details, and keep the form open so the photos can be tried again.
+        _refreshFeeds();
+        _original = _original.copyWith(
+          title: title,
+          description: description,
+          location: location,
+          category: _selectedCategory,
+        );
+      }
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Failed to update report: $e'),
+            content: Text(textSaved
+                ? 'Details saved, but the photos could not be updated: $e'
+                : 'Failed to update report: $e'),
             backgroundColor: Colors.red,
             behavior: SnackBarBehavior.floating,
           ),
@@ -96,7 +200,9 @@ class _EditReportDialogState extends ConsumerState<EditReportDialog> {
       backgroundColor: isDark ? const Color(0xFF1E293B) : Colors.white,
       content: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 480),
-        child: SingleChildScrollView(
+        child: _isLoading
+            ? const SizedBox(width: 480, height: 160, child: Center(child: CircularProgressIndicator()))
+            : SingleChildScrollView(
           child: Form(
             key: _formKey,
             child: Column(
@@ -152,6 +258,15 @@ class _EditReportDialogState extends ConsumerState<EditReportDialog> {
                   },
                 ),
                 const SizedBox(height: 8),
+                PhotoPickerField(
+                  photos: _photos,
+                  enabled: _photosReady && !_isSaving,
+                  label: _photosReady
+                      ? null
+                      : "Photos (couldn't load this report's photos, so they can't be changed right now)",
+                  onChanged: (p) => setState(() => _photos = p),
+                ),
+                const SizedBox(height: 8),
                 TextFormField(
                   controller: _descController,
                   maxLines: 4,
@@ -178,7 +293,7 @@ class _EditReportDialogState extends ConsumerState<EditReportDialog> {
           child: const Text('Cancel'),
         ),
         FilledButton(
-          onPressed: _isSaving ? null : _handleSave,
+          onPressed: _isSaving || _isLoading ? null : _handleSave,
           child: _isSaving
               ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
               : const Text('Save Changes'),
